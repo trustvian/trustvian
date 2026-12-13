@@ -10,6 +10,17 @@ actually depend on.
 
 ### Added
 
+- **Whole-scope figures come from the server.** `GET
+  /v1/projects/{project_id}/evaluation-runs/recent` carries `status_counts`
+  and `run_count`, the scope's runs by status, and `GET
+  /v1/projects/{project_id}/promotions` carries `outcome_counts` and
+  `promotion_count`, the project's gate decisions by outcome. Both are read
+  in the same transaction as the page, do not depend on `after`, and are
+  canonical decimal strings; a status or outcome with no rows is absent.
+  `GET /v1/evaluation-runs/{run_id}/behaviors` accepts
+  `order=observations_desc`, most observed first, and every response states
+  its `order`. All three are additive; the Overview does not read them yet
+  ([task 110](docs/tasks/v0.13/110-browser-computes-nothing.md)).
 - **The Live view tells the actors of one run apart.** Every realtime
   `observation` frame carries `actor_id`, `actor_id_state` and `actor_type`,
   the ingested record's actor as display metadata: an id over 256 bytes

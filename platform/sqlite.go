@@ -3840,6 +3840,55 @@ func (s *SQLiteStore) RecentEvaluationRuns(
 	return queryRecentRuns(ctx, sqlQuerier{s.db}, scope, after, limit)
 }
 
+// RecentEvaluationRunPage reads a recent-runs page and its scope's status
+// counts in one read transaction (task 110), so both describe one instant.
+func (s *SQLiteStore) RecentEvaluationRunPage(
+	ctx context.Context, scope RunScope, after RecencyCursor, limit int,
+) (RecentRunPage, error) {
+	var page RecentRunPage
+	err := s.readSnapshot(ctx, "read recent runs", func(q sqlQuerier) error {
+		var err error
+		page, err = queryRecentRunPage(ctx, q, scope, after, limit)
+		return err
+	})
+	return page, err
+}
+
+// ProjectPromotionPage reads a promotion page and its project's outcome
+// counts in one read transaction (task 110).
+func (s *SQLiteStore) ProjectPromotionPage(
+	ctx context.Context, projectID ProjectID, after PromotionID, limit int,
+) (ProjectPromotionPage, error) {
+	if err := validatePromotionPage(after, limit); err != nil {
+		return ProjectPromotionPage{}, err
+	}
+	var page ProjectPromotionPage
+	err := s.readSnapshot(ctx, "read promotions", func(q sqlQuerier) error {
+		var err error
+		page, err = queryProjectPromotionPage(ctx, q, projectID, after, limit)
+		return err
+	})
+	return page, err
+}
+
+// readSnapshot runs fn's queries inside one read transaction, the discipline
+// RunTraces follows: every statement fn makes sees the same database state.
+func (s *SQLiteStore) readSnapshot(ctx context.Context, what string, fn func(q sqlQuerier) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("platform: %s: %w", what, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only; nothing to lose on rollback
+
+	if err := fn(sqlQuerier{tx}); err != nil {
+		return err
+	}
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return fmt.Errorf("platform: %s: %w", what, err)
+	}
+	return nil
+}
+
 // RunSessions is RunTraces over the session column (task 103).
 func (s *SQLiteStore) RunSessions(
 	ctx context.Context, id EvaluationRunID, after uint64, limit int,

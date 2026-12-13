@@ -242,25 +242,12 @@ func queryRecentRuns(
 	ctx context.Context, q evidenceQuerier, scope RunScope, after RecencyCursor, limit int,
 ) ([]RecentRun, error) {
 	var query strings.Builder
-	args := make([]any, 0, 5)
 	query.WriteString(`SELECT r.id, r.candidate_id, r.environment, r.behavioral_profile, r.status,
 	        r.created_at, r.started_at, r.finished_at, r.failure_reason, r.created_order
 	   FROM ` + tableRuns + ` r`)
-	switch {
-	case scope.CandidateID != "":
-		query.WriteString(` WHERE r.candidate_id = ?`)
-		args = append(args, string(scope.CandidateID))
-	case scope.AgentID != "":
-		query.WriteString(` JOIN ` + tableCandidates + ` c ON c.id = r.candidate_id
-		  WHERE c.agent_id = ?`)
-		args = append(args, string(scope.AgentID))
-	case scope.ProjectID != "":
-		query.WriteString(` JOIN ` + tableCandidates + ` c ON c.id = r.candidate_id
-		  JOIN ` + tableAgents + ` a ON a.id = c.agent_id
-		  WHERE a.project_id = ?`)
-		args = append(args, string(scope.ProjectID))
-	default:
-		return nil, fmt.Errorf("%w: a recency read names no scope", ErrRunScope)
+	args, err := writeRunScope(&query, scope)
+	if err != nil {
+		return nil, err
 	}
 	if !after.IsZero() {
 		query.WriteString(` AND (r.created_order < ? OR (r.created_order = ? AND r.id < ?))`)
@@ -308,6 +295,120 @@ func queryRecentRuns(
 	return out, nil
 }
 
+// writeRunScope appends the join and predicate that select the runs of one
+// scope, and returns their bound arguments. The narrowest non-empty identifier
+// decides it. Shared by the page and its status counts, so the two cannot
+// disagree about which runs a scope holds.
+func writeRunScope(query *strings.Builder, scope RunScope) ([]any, error) {
+	switch {
+	case scope.CandidateID != "":
+		query.WriteString(` WHERE r.candidate_id = ?`)
+		return []any{string(scope.CandidateID)}, nil
+	case scope.AgentID != "":
+		query.WriteString(` JOIN ` + tableCandidates + ` c ON c.id = r.candidate_id
+		  WHERE c.agent_id = ?`)
+		return []any{string(scope.AgentID)}, nil
+	case scope.ProjectID != "":
+		query.WriteString(` JOIN ` + tableCandidates + ` c ON c.id = r.candidate_id
+		  JOIN ` + tableAgents + ` a ON a.id = c.agent_id
+		  WHERE a.project_id = ?`)
+		return []any{string(scope.ProjectID)}, nil
+	default:
+		return nil, fmt.Errorf("%w: a recency read names no scope", ErrRunScope)
+	}
+}
+
+// RunStatusCounts is how many runs a scope holds in each lifecycle state
+// (task 110, D1). A status with no runs is absent, never zero: a zero is a
+// figure nobody measured.
+type RunStatusCounts map[RunStatus]uint64
+
+// Total is the sum of every status's count.
+func (c RunStatusCounts) Total() uint64 {
+	var total uint64
+	for _, n := range c {
+		total += n
+	}
+	return total
+}
+
+// RecentRunPage is one newest-first page of a scope's runs and the scope's
+// status counts, read from one snapshot so both describe the same moment.
+//
+// The counts cover every run in the scope, not the page: they are the same on
+// every page of one scope and do not depend on the cursor.
+type RecentRunPage struct {
+	Runs         []RecentRun
+	StatusCounts RunStatusCounts
+}
+
+// RecentRunPageStore reads a recent-runs page together with its scope's
+// status counts (task 110). A capability of its own beside RecentRunStore, so
+// a backend that orders runs but cannot count them in the same snapshot says
+// so rather than answering from two moments.
+type RecentRunPageStore interface {
+	RecentEvaluationRunPage(
+		ctx context.Context, scope RunScope, after RecencyCursor, limit int,
+	) (RecentRunPage, error)
+}
+
+// queryRecentRunPage reads the page and the counts through one querier, which
+// each backend binds to one read transaction.
+func queryRecentRunPage(
+	ctx context.Context, q evidenceQuerier, scope RunScope, after RecencyCursor, limit int,
+) (RecentRunPage, error) {
+	runs, err := queryRecentRuns(ctx, q, scope, after, limit)
+	if err != nil {
+		return RecentRunPage{}, err
+	}
+	counts, err := queryRunStatusCounts(ctx, q, scope)
+	if err != nil {
+		return RecentRunPage{}, err
+	}
+	return RecentRunPage{Runs: runs, StatusCounts: counts}, nil
+}
+
+// queryRunStatusCounts counts the scope's runs by status.
+//
+// A GROUP BY over the runs the scope already resolves. No index counts them,
+// so its cost grows with the scope's runs; task 110 records the measurement.
+// A status outside the closed vocabulary is corruption, never a new key.
+func queryRunStatusCounts(
+	ctx context.Context, q evidenceQuerier, scope RunScope,
+) (RunStatusCounts, error) {
+	var query strings.Builder
+	query.WriteString(`SELECT r.status, COUNT(*) FROM ` + tableRuns + ` r`)
+	args, err := writeRunScope(&query, scope)
+	if err != nil {
+		return nil, err
+	}
+	query.WriteString(` GROUP BY r.status`)
+
+	rows, err := q.query(ctx, q.rebind(query.String()), args...)
+	if err != nil {
+		return nil, fmt.Errorf("platform: count runs by status: %w", err)
+	}
+	defer rows.Close()
+
+	counts := RunStatusCounts{}
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, fmt.Errorf("platform: count runs by status: %w", err)
+		}
+		if !RunStatus(status).valid() || n < 1 {
+			return nil, fmt.Errorf("%w: %d evaluation run(s) with status %q",
+				ErrStoreCorrupt, n, preview(status))
+		}
+		counts[RunStatus(status)] = uint64(n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("platform: count runs by status: %w", err)
+	}
+	return counts, nil
+}
+
 // RecentEvaluationRuns lists runs newest first within an explicit scope.
 //
 // The project is required and must exist. An agent, when named, must belong to
@@ -317,52 +418,81 @@ func queryRecentRuns(
 func (c *ControlPlane) RecentEvaluationRuns(
 	ctx context.Context, scope RunScope, after string, limit int,
 ) ([]RecentRun, error) {
-	if err := validateID("recent runs project id", string(scope.ProjectID)); err != nil {
-		return nil, err
-	}
-	if limit < 1 || limit > MaxListPage {
-		return nil, fmt.Errorf("%w: recent runs limit %d is outside 1..%d", ErrInvalidID, limit, MaxListPage)
-	}
-	cursor, err := ParseRecencyCursor(after)
+	cursor, err := c.checkRecentRunRead(ctx, scope, after, limit)
 	if err != nil {
 		return nil, err
-	}
-	if _, err := c.control.Project(ctx, scope.ProjectID); err != nil {
-		return nil, err
-	}
-	if scope.AgentID != "" {
-		agent, err := c.control.Agent(ctx, scope.AgentID)
-		if err != nil {
-			return nil, err
-		}
-		if agent.ProjectID() != scope.ProjectID {
-			return nil, fmt.Errorf("%w: agent %s belongs to project %s, not %s", ErrRunScope,
-				preview(string(scope.AgentID)), preview(string(agent.ProjectID())), preview(string(scope.ProjectID)))
-		}
-	}
-	if scope.CandidateID != "" {
-		candidate, err := c.control.Candidate(ctx, scope.CandidateID)
-		if err != nil {
-			return nil, err
-		}
-		if scope.AgentID != "" && candidate.AgentID() != scope.AgentID {
-			return nil, fmt.Errorf("%w: candidate %s belongs to agent %s, not %s", ErrRunScope,
-				preview(string(scope.CandidateID)), preview(string(candidate.AgentID())), preview(string(scope.AgentID)))
-		}
-		if scope.AgentID == "" {
-			agent, err := c.control.Agent(ctx, candidate.AgentID())
-			if err != nil {
-				return nil, err
-			}
-			if agent.ProjectID() != scope.ProjectID {
-				return nil, fmt.Errorf("%w: candidate %s belongs to project %s, not %s", ErrRunScope,
-					preview(string(scope.CandidateID)), preview(string(agent.ProjectID())), preview(string(scope.ProjectID)))
-			}
-		}
 	}
 	store, ok := c.evaluations.(RecentRunStore)
 	if !ok {
 		return nil, fmt.Errorf("%w: this store cannot order runs by recency", ErrStoreSchemaVersion)
 	}
 	return store.RecentEvaluationRuns(ctx, scope, cursor, limit)
+}
+
+// RecentEvaluationRunPage is RecentEvaluationRuns with the scope's status
+// counts read in the same snapshot (task 110, D1). It checks the scope exactly
+// as RecentEvaluationRuns does.
+func (c *ControlPlane) RecentEvaluationRunPage(
+	ctx context.Context, scope RunScope, after string, limit int,
+) (RecentRunPage, error) {
+	cursor, err := c.checkRecentRunRead(ctx, scope, after, limit)
+	if err != nil {
+		return RecentRunPage{}, err
+	}
+	store, ok := c.evaluations.(RecentRunPageStore)
+	if !ok {
+		return RecentRunPage{}, fmt.Errorf("%w: this store cannot count runs by status", ErrStoreSchemaVersion)
+	}
+	return store.RecentEvaluationRunPage(ctx, scope, cursor, limit)
+}
+
+// checkRecentRunRead validates a recency read's bounds and scope, and returns
+// its parsed cursor.
+func (c *ControlPlane) checkRecentRunRead(
+	ctx context.Context, scope RunScope, after string, limit int,
+) (RecencyCursor, error) {
+	if err := validateID("recent runs project id", string(scope.ProjectID)); err != nil {
+		return RecencyCursor{}, err
+	}
+	if limit < 1 || limit > MaxListPage {
+		return RecencyCursor{}, fmt.Errorf("%w: recent runs limit %d is outside 1..%d", ErrInvalidID, limit, MaxListPage)
+	}
+	cursor, err := ParseRecencyCursor(after)
+	if err != nil {
+		return RecencyCursor{}, err
+	}
+	if _, err := c.control.Project(ctx, scope.ProjectID); err != nil {
+		return RecencyCursor{}, err
+	}
+	if scope.AgentID != "" {
+		agent, err := c.control.Agent(ctx, scope.AgentID)
+		if err != nil {
+			return RecencyCursor{}, err
+		}
+		if agent.ProjectID() != scope.ProjectID {
+			return RecencyCursor{}, fmt.Errorf("%w: agent %s belongs to project %s, not %s", ErrRunScope,
+				preview(string(scope.AgentID)), preview(string(agent.ProjectID())), preview(string(scope.ProjectID)))
+		}
+	}
+	if scope.CandidateID != "" {
+		candidate, err := c.control.Candidate(ctx, scope.CandidateID)
+		if err != nil {
+			return RecencyCursor{}, err
+		}
+		if scope.AgentID != "" && candidate.AgentID() != scope.AgentID {
+			return RecencyCursor{}, fmt.Errorf("%w: candidate %s belongs to agent %s, not %s", ErrRunScope,
+				preview(string(scope.CandidateID)), preview(string(candidate.AgentID())), preview(string(scope.AgentID)))
+		}
+		if scope.AgentID == "" {
+			agent, err := c.control.Agent(ctx, candidate.AgentID())
+			if err != nil {
+				return RecencyCursor{}, err
+			}
+			if agent.ProjectID() != scope.ProjectID {
+				return RecencyCursor{}, fmt.Errorf("%w: candidate %s belongs to project %s, not %s", ErrRunScope,
+					preview(string(scope.CandidateID)), preview(string(agent.ProjectID())), preview(string(scope.ProjectID)))
+			}
+		}
+	}
+	return cursor, nil
 }

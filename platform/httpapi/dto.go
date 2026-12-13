@@ -791,11 +791,17 @@ type gateLimitsResponseDTO struct {
 //
 // next_after is omitted on the last page, so its presence means exactly "call
 // again" rather than "there might be more".
+//
+// outcome_counts and promotion_count (task 110, D2) cover every promotion in
+// the project, not this page: the same on every page, independent of `after`.
+// Each count is a decimal string; an outcome with none is absent, never "0".
 type promotionListResponse struct {
-	Version    string              `json:"version"`
-	ProjectID  string              `json:"project_id"`
-	Promotions []promotionResponse `json:"promotions"`
-	NextAfter  string              `json:"next_after,omitempty"`
+	Version        string              `json:"version"`
+	ProjectID      string              `json:"project_id"`
+	OutcomeCounts  map[string]string   `json:"outcome_counts"`
+	PromotionCount string              `json:"promotion_count"`
+	Promotions     []promotionResponse `json:"promotions"`
+	NextAfter      string              `json:"next_after,omitempty"`
 }
 
 // ---------------------------------------------------------------------
@@ -915,34 +921,47 @@ func newEvaluationRunListResponse(
 // Order is stated in the payload as well as by the route, so a stored
 // response cannot be mistaken for an identifier-ordered page. The scope echoes
 // what was asked: a narrowing the reader did not send is absent, never empty.
+//
+// status_counts and run_count (task 110, D1) cover every run in the scope, not
+// this page: the same on every page of one scope, independent of `after`, and
+// read in the same snapshot as the page. Each count is a decimal string; a
+// status with no runs is absent, never "0".
 type recentRunListResponse struct {
-	Version     string                  `json:"version"`
-	ProjectID   string                  `json:"project_id"`
-	AgentID     string                  `json:"agent_id,omitempty"`
-	CandidateID string                  `json:"candidate_id,omitempty"`
-	Order       string                  `json:"order"`
-	Runs        []evaluationRunResponse `json:"evaluation_runs"`
-	NextAfter   string                  `json:"next_after,omitempty"`
+	Version      string                  `json:"version"`
+	ProjectID    string                  `json:"project_id"`
+	AgentID      string                  `json:"agent_id,omitempty"`
+	CandidateID  string                  `json:"candidate_id,omitempty"`
+	Order        string                  `json:"order"`
+	StatusCounts map[string]string       `json:"status_counts"`
+	RunCount     string                  `json:"run_count"`
+	Runs         []evaluationRunResponse `json:"evaluation_runs"`
+	NextAfter    string                  `json:"next_after,omitempty"`
 }
 
 // recentRunOrder names the order this collection returns.
 const recentRunOrder = "created_at_desc"
 
 func newRecentRunListResponse(
-	scope platform.RunScope, runs []platform.RecentRun, nextAfter string,
+	scope platform.RunScope, result platform.RecentRunPage, nextAfter string,
 ) recentRunListResponse {
-	page := make([]evaluationRunResponse, 0, len(runs))
-	for _, run := range runs {
+	page := make([]evaluationRunResponse, 0, len(result.Runs))
+	for _, run := range result.Runs {
 		page = append(page, newEvaluationRunResponse(run.Run))
 	}
+	counts := make(map[string]string, len(result.StatusCounts))
+	for status, n := range result.StatusCounts {
+		counts[string(status)] = u64(n)
+	}
 	return recentRunListResponse{
-		Version:     WireVersion,
-		ProjectID:   string(scope.ProjectID),
-		AgentID:     string(scope.AgentID),
-		CandidateID: string(scope.CandidateID),
-		Order:       recentRunOrder,
-		Runs:        page,
-		NextAfter:   nextAfter,
+		Version:      WireVersion,
+		ProjectID:    string(scope.ProjectID),
+		AgentID:      string(scope.AgentID),
+		CandidateID:  string(scope.CandidateID),
+		Order:        recentRunOrder,
+		StatusCounts: counts,
+		RunCount:     u64(result.StatusCounts.Total()),
+		Runs:         page,
+		NextAfter:    nextAfter,
 	}
 }
 
@@ -970,9 +989,13 @@ type runBehaviorDTO struct {
 // Complete is not omitempty: false is the value that matters most, and a field
 // that vanishes when it is false would be absent exactly when a consumer needed
 // to see it.
+//
+// Order (task 110) states which order the rows are in, as the recent-runs
+// response does, so a stored response cannot be mistaken for the other.
 type runBehaviorListResponse struct {
 	Version   string           `json:"version"`
 	RunID     string           `json:"run_id"`
+	Order     string           `json:"order"`
 	Complete  bool             `json:"complete"`
 	Behaviors []runBehaviorDTO `json:"behaviors"`
 
@@ -980,7 +1003,7 @@ type runBehaviorListResponse struct {
 }
 
 func newRunBehaviorListResponse(
-	runID string, page platform.EvaluationRunBehaviorPage, nextAfter string,
+	runID string, order platform.BehaviorOrder, page platform.EvaluationRunBehaviorPage, nextAfter string,
 ) runBehaviorListResponse {
 	behaviors := make([]runBehaviorDTO, 0, len(page.Entries))
 	for _, entry := range page.Entries {
@@ -993,6 +1016,7 @@ func newRunBehaviorListResponse(
 	return runBehaviorListResponse{
 		Version:   WireVersion,
 		RunID:     runID,
+		Order:     string(order),
 		Complete:  page.Complete,
 		Behaviors: behaviors,
 		NextAfter: nextAfter,

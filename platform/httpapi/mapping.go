@@ -378,16 +378,22 @@ func newPromotionResponse(p platform.Promotion) promotionResponse {
 }
 
 func newPromotionListResponse(
-	projectID string, promotions []platform.Promotion, nextAfter string,
+	projectID string, result platform.ProjectPromotionPage, nextAfter string,
 ) promotionListResponse {
-	rows := make([]promotionResponse, 0, len(promotions))
-	for _, promotion := range promotions {
+	rows := make([]promotionResponse, 0, len(result.Promotions))
+	for _, promotion := range result.Promotions {
 		rows = append(rows, newPromotionResponse(promotion))
 	}
+	counts := make(map[string]string, len(result.OutcomeCounts))
+	for outcome, n := range result.OutcomeCounts {
+		counts[string(outcome)] = u64(n)
+	}
 	return promotionListResponse{
-		Version:    WireVersion,
-		ProjectID:  projectID,
-		Promotions: rows,
-		NextAfter:  nextAfter,
+		Version:        WireVersion,
+		ProjectID:      projectID,
+		OutcomeCounts:  counts,
+		PromotionCount: u64(result.OutcomeCounts.Total()),
+		Promotions:     rows,
+		NextAfter:      nextAfter,
 	}
 }
