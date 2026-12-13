@@ -1108,6 +1108,43 @@ func (s *PostgresStore) RecentEvaluationRuns(
 	return queryRecentRuns(ctx, s.querier(), scope, after, limit)
 }
 
+// RecentEvaluationRunPage reads a recent-runs page and its scope's status
+// counts in one repeatable-read snapshot (task 110).
+func (s *PostgresStore) RecentEvaluationRunPage(
+	ctx context.Context, scope RunScope, after RecencyCursor, limit int,
+) (RecentRunPage, error) {
+	var page RecentRunPage
+	err := s.withReadSnapshot(ctx, func(tx pgx.Tx) error {
+		var err error
+		page, err = queryRecentRunPage(ctx, pgxQuerier{q: tx}, scope, after, limit)
+		return err
+	})
+	if err != nil {
+		return RecentRunPage{}, err
+	}
+	return page, nil
+}
+
+// ProjectPromotionPage reads a promotion page and its project's outcome
+// counts in one repeatable-read snapshot (task 110).
+func (s *PostgresStore) ProjectPromotionPage(
+	ctx context.Context, projectID ProjectID, after PromotionID, limit int,
+) (ProjectPromotionPage, error) {
+	if err := validatePromotionPage(after, limit); err != nil {
+		return ProjectPromotionPage{}, err
+	}
+	var page ProjectPromotionPage
+	err := s.withReadSnapshot(ctx, func(tx pgx.Tx) error {
+		var err error
+		page, err = queryProjectPromotionPage(ctx, pgxQuerier{q: tx}, projectID, after, limit)
+		return err
+	})
+	if err != nil {
+		return ProjectPromotionPage{}, err
+	}
+	return page, nil
+}
+
 // RunSessions is RunTraces over the session column (task 103).
 func (s *PostgresStore) RunSessions(
 	ctx context.Context, id EvaluationRunID, after uint64, limit int,

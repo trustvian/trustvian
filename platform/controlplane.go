@@ -697,6 +697,21 @@ func (c *ControlPlane) ProjectPromotions(
 	return c.control.ProjectPromotions(ctx, projectID, after, limit)
 }
 
+// ProjectPromotionPage is ProjectPromotions with the project's outcome counts
+// read in the same snapshot (task 110, D2).
+func (c *ControlPlane) ProjectPromotionPage(
+	ctx context.Context, projectID ProjectID, after PromotionID, limit int,
+) (ProjectPromotionPage, error) {
+	if err := validateID("project id", string(projectID)); err != nil {
+		return ProjectPromotionPage{}, err
+	}
+	store, ok := c.control.(ProjectPromotionPageStore)
+	if !ok {
+		return ProjectPromotionPage{}, fmt.Errorf("%w: this store cannot count promotions by outcome", ErrStoreSchemaVersion)
+	}
+	return store.ProjectPromotionPage(ctx, projectID, after, limit)
+}
+
 // ---------------------------------------------------------------------
 // Evaluation run lifecycle
 // ---------------------------------------------------------------------
@@ -1220,11 +1235,23 @@ type EvaluationRunBehaviorPage struct {
 func (c *ControlPlane) EvaluationRunBehaviors(
 	ctx context.Context, runID EvaluationRunID, after string, limit int,
 ) (EvaluationRunBehaviorPage, error) {
+	return c.EvaluationRunBehaviorsInOrder(ctx, runID, BehaviorOrderFingerprint, after, limit)
+}
+
+// EvaluationRunBehaviorsInOrder is EvaluationRunBehaviors in a chosen order
+// (task 110, D3). Fingerprint order is exactly EvaluationRunBehaviors; the
+// ranked order's cursor is FormatBehaviorCursor's composite.
+func (c *ControlPlane) EvaluationRunBehaviorsInOrder(
+	ctx context.Context, runID EvaluationRunID, order BehaviorOrder, after string, limit int,
+) (EvaluationRunBehaviorPage, error) {
 	if err := validateID("evaluation run behavior run id", string(runID)); err != nil {
 		return EvaluationRunBehaviorPage{}, err
 	}
 	if err := validateListPage("evaluation run behavior", after, limit); err != nil {
 		return EvaluationRunBehaviorPage{}, err
+	}
+	if order != BehaviorOrderFingerprint && order != BehaviorOrderObservations {
+		return EvaluationRunBehaviorPage{}, fmt.Errorf("%w: %q is not a behavior order", ErrInvalidID, preview(string(order)))
 	}
 
 	// Loaded first so a missing run is ErrStoreNotFound — a 404 — rather than
@@ -1244,6 +1271,13 @@ func (c *ControlPlane) EvaluationRunBehaviors(
 	// what makes `after` a stable cursor: the same page boundary every time,
 	// independent of map iteration order and of arrival order.
 	entries := snapshot.Entries()
+	if order == BehaviorOrderObservations {
+		page, err := rankedBehaviorPage(entries, after, limit)
+		if err != nil {
+			return EvaluationRunBehaviorPage{}, err
+		}
+		return EvaluationRunBehaviorPage{Entries: page, Complete: snapshot.Complete()}, nil
+	}
 	start := 0
 	if after != "" {
 		// Exclusive, and by byte order rather than by position — a cursor

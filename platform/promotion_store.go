@@ -532,6 +532,99 @@ func queryPromotionPage(
 	return promotions, nil
 }
 
+// ProjectOutcomeCounts is how many recorded promotions a project holds for
+// each outcome (task 110, D2). An outcome with no promotions is absent, never
+// zero.
+type ProjectOutcomeCounts map[PromotionOutcome]uint64
+
+// Total is the sum of every outcome's count.
+func (c ProjectOutcomeCounts) Total() uint64 {
+	var total uint64
+	for _, n := range c {
+		total += n
+	}
+	return total
+}
+
+// ProjectPromotionPage is one identifier-ordered page of a project's promotions and
+// the project's outcome counts, read from one snapshot. The counts cover every
+// promotion in the project, not the page.
+type ProjectPromotionPage struct {
+	Promotions    []Promotion
+	OutcomeCounts ProjectOutcomeCounts
+}
+
+// ProjectPromotionPageStore reads a promotion page together with its project's
+// outcome counts (task 110). A capability of its own, as RecentRunPageStore
+// is, so the counts and the page always come from the same moment.
+type ProjectPromotionPageStore interface {
+	ProjectPromotionPage(
+		ctx context.Context, projectID ProjectID, after PromotionID, limit int,
+	) (ProjectPromotionPage, error)
+}
+
+// queryProjectPromotionPage reads the project's existence, its page and its
+// counts through one querier, which each backend binds to one read
+// transaction.
+func queryProjectPromotionPage(
+	ctx context.Context, q evidenceQuerier, projectID ProjectID, after PromotionID, limit int,
+) (ProjectPromotionPage, error) {
+	var exists string
+	err := q.queryRow(ctx, q.rebind(`SELECT id FROM `+tableProjects+` WHERE id = ?`),
+		string(projectID)).Scan(&exists)
+	switch {
+	case q.noRows(err):
+		return ProjectPromotionPage{}, fmt.Errorf("%w: project %s", ErrStoreNotFound, preview(string(projectID)))
+	case err != nil:
+		return ProjectPromotionPage{}, fmt.Errorf("platform: verify project: %w", err)
+	}
+	promotions, err := queryPromotionPage(ctx, q, projectID, after, limit)
+	if err != nil {
+		return ProjectPromotionPage{}, err
+	}
+	counts, err := queryPromotionOutcomeCounts(ctx, q, projectID)
+	if err != nil {
+		return ProjectPromotionPage{}, err
+	}
+	return ProjectPromotionPage{Promotions: promotions, OutcomeCounts: counts}, nil
+}
+
+// queryPromotionOutcomeCounts counts a project's promotions by outcome.
+//
+// A GROUP BY over the rows the list already reads by project. An outcome
+// outside the closed vocabulary is corruption, as it is when one row is read.
+func queryPromotionOutcomeCounts(
+	ctx context.Context, q evidenceQuerier, projectID ProjectID,
+) (ProjectOutcomeCounts, error) {
+	rows, err := q.query(ctx, q.rebind(
+		`SELECT outcome, COUNT(*) FROM `+tablePromotions+`
+		 WHERE project_id = ?
+		 GROUP BY outcome`),
+		string(projectID))
+	if err != nil {
+		return nil, fmt.Errorf("platform: count promotions by outcome: %w", err)
+	}
+	defer rows.Close()
+
+	counts := ProjectOutcomeCounts{}
+	for rows.Next() {
+		var outcome string
+		var n int64
+		if err := rows.Scan(&outcome, &n); err != nil {
+			return nil, fmt.Errorf("platform: count promotions by outcome: %w", err)
+		}
+		if !PromotionOutcome(outcome).valid() || n < 1 {
+			return nil, fmt.Errorf("%w: %d promotion(s) with outcome %q",
+				ErrStoreCorrupt, n, preview(outcome))
+		}
+		counts[PromotionOutcome(outcome)] = uint64(n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("platform: count promotions by outcome: %w", err)
+	}
+	return counts, nil
+}
+
 // promotionEnvironmentOrder returns the promotion's two environment refs in
 // the order their rows must be locked: (project_id, ref) byte order.
 //

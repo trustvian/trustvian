@@ -1119,19 +1119,21 @@ func (h *Handler) listPromotions(w http.ResponseWriter, r *http.Request) {
 	}
 	after := r.URL.Query().Get("after")
 
-	page, err := h.controlPlane.ProjectPromotions(r.Context(),
+	// The page and the project's outcome counts come from one snapshot (task
+	// 110, D2).
+	result, err := h.controlPlane.ProjectPromotionPage(r.Context(),
 		platform.ProjectID(projectID), platform.PromotionID(after), limit)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
 
-	nextAfter, err := h.promotionContinuation(r.Context(), projectID, page, limit)
+	nextAfter, err := h.promotionContinuation(r.Context(), projectID, result.Promotions, limit)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, newPromotionListResponse(projectID, page, nextAfter))
+	writeJSON(w, http.StatusOK, newPromotionListResponse(projectID, result, nextAfter))
 }
 
 // promotionContinuation reports the cursor to publish after this page, or ""
@@ -1361,11 +1363,14 @@ func (h *Handler) listRecentRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	after := query.Get("after")
 
-	page, err := h.controlPlane.RecentEvaluationRuns(r.Context(), scope, after, limit)
+	// The page and the scope's status counts come from one snapshot (task 110,
+	// D1); the probe below asks only whether another row follows.
+	result, err := h.controlPlane.RecentEvaluationRunPage(r.Context(), scope, after, limit)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
+	page := result.Runs
 
 	nextAfter := ""
 	if len(page) == limit {
@@ -1381,13 +1386,15 @@ func (h *Handler) listRecentRuns(w http.ResponseWriter, r *http.Request) {
 			nextAfter = last
 		}
 	}
-	writeJSON(w, http.StatusOK, newRecentRunListResponse(scope, page, nextAfter))
+	writeJSON(w, http.StatusOK, newRecentRunListResponse(scope, result, nextAfter))
 }
 
 // runBehaviors serves GET /v1/evaluation-runs/{run_id}/behaviors.
 //
 // Paged exactly as task 065's collections are, reused rather than redesigned:
-// ordered by fingerprint byte-ascending, `after` exclusive, limit 1..64.
+// ordered by fingerprint byte-ascending, `after` exclusive, limit 1..64. With
+// `order=observations_desc` (task 110) the rows are ranked by observation
+// count instead, and the cursor is the composite (count, fingerprint).
 //
 // next_after is established by a second bounded question rather than by asking
 // for limit+1, which is the correction task 066 made when a transport widened
@@ -1402,8 +1409,15 @@ func (h *Handler) runBehaviors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after := r.URL.Query().Get("after")
+	// An optional order (task 110, D3). Absent is fingerprint order, exactly as
+	// before; a value this server does not know is 400, never a guess.
+	order, err := platform.ParseBehaviorOrder(r.URL.Query().Get("order"))
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
 
-	page, err := h.controlPlane.EvaluationRunBehaviors(r.Context(), runID, after, limit)
+	page, err := h.controlPlane.EvaluationRunBehaviorsInOrder(r.Context(), runID, order, after, limit)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -1411,8 +1425,8 @@ func (h *Handler) runBehaviors(w http.ResponseWriter, r *http.Request) {
 
 	nextAfter := ""
 	if len(page.Entries) == limit {
-		last := page.Entries[len(page.Entries)-1].FingerprintID
-		probe, err := h.controlPlane.EvaluationRunBehaviors(r.Context(), runID, last, 1)
+		last := platform.FormatBehaviorCursor(order, page.Entries[len(page.Entries)-1])
+		probe, err := h.controlPlane.EvaluationRunBehaviorsInOrder(r.Context(), runID, order, last, 1)
 		if err != nil {
 			h.writeError(w, err)
 			return
@@ -1421,7 +1435,7 @@ func (h *Handler) runBehaviors(w http.ResponseWriter, r *http.Request) {
 			nextAfter = last
 		}
 	}
-	writeJSON(w, http.StatusOK, newRunBehaviorListResponse(string(runID), page, nextAfter))
+	writeJSON(w, http.StatusOK, newRunBehaviorListResponse(string(runID), order, page, nextAfter))
 }
 
 // runObservations returns one bounded page of a run's retained per-observation
