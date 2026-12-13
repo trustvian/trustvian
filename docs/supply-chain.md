@@ -257,6 +257,23 @@ Resolved rather than excepted:
     archive digests. The source commit it builds still carries
     `x/net v0.58.0`. Moving it to a commit with this fix is the separate
     reviewed change `runtime.env` describes.
+- Five advisories published after 2026-10-17, all reachable in the
+  **processor** module through the Collector, cleared by upgrading the
+  Collector from `v1.66.0` / `v0.160.0` to `v1.71.0` / `v0.165.0`, the first
+  release that fixes all of them, with no exception:
+  - `GO-2026-7058` in `config/configgrpc` and `config/confighttp` (unbounded
+    zstd decoder window), fixed in `v1.71.0`;
+  - `GO-2026-7044` in `exporter/exporterhelper`, fixed in `v0.164.0`;
+  - `GO-2026-6974` in `go.opentelemetry.io/otel/sdk`, `sdk/log` and `trace`,
+    fixed in `v1.47.0`;
+  - `GO-2026-7051` in `golang.org/x/net`, fixed in `v0.64.0`, now an explicit
+    requirement as `v0.60.0` was;
+  - `GO-2026-6865` in `github.com/klauspost/compress`, fixed in `v1.20.2`;
+    the Collector requires `v1.20.3`.
+
+  Minimal version selection raised `grpc` to `v1.85.0` and `x/crypto`,
+  `x/sync`, `x/sys` and `x/text` with them. The root, platform and examples
+  modules were not affected.
 
 Exceptions are recorded per-finding with a review condition; there are no
 time-unbounded blanket ignores, and a finding is excepted only when no
