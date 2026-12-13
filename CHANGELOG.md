@@ -28,6 +28,18 @@ actually depend on.
   open; resume draws them with no pulse and re-reads the run's progress once.
   A longer pause is stated, never silent, and the view starts again from then.
 
+### Security
+
+- **The Collector is upgraded to `v1.71.0` / `v0.165.0`** in the processor
+  module, which clears five advisories published after v0.12.1 and reachable
+  through the Collector: `GO-2026-7058` (`configgrpc`, `confighttp`),
+  `GO-2026-7044` (`exporterhelper`), `GO-2026-6974` (OpenTelemetry Go SDK,
+  now `v1.47.0`), `GO-2026-7051` (`golang.org/x/net`, now `v0.64.0`) and
+  `GO-2026-6865` (`klauspost/compress`, now `v1.20.3`)
+  ([`docs/supply-chain.md`](docs/supply-chain.md)). The root, platform and
+  examples modules were not affected. v0.12.1's published collector binaries
+  and image predate the fix.
+
 ## v0.12.1 — Audit fixes
 
 ### Fixed
